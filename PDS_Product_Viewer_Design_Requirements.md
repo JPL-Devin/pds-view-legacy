@@ -33,11 +33,12 @@
   - [6.4 Frontend Component Architecture](#64-frontend-component-architecture)
   - [6.5 State Management](#65-state-management)
 - [7. Tech Stack Trade Study](#7-tech-stack-trade-study)
-- [8. PDS Ecosystem Integration Diagram](#8-pds-ecosystem-integration-diagram)
-- [9. UI/UX Design Principles](#9-uiux-design-principles)
-- [10. Migration Path](#10-migration-path)
-- [11. Risks and Mitigations](#11-risks-and-mitigations)
-- [12. Glossary](#12-glossary)
+- [8. Client-Side vs. Server-Side Reader Trade Study](#8-client-side-vs-server-side-reader-trade-study)
+- [9. PDS Ecosystem Integration Diagram](#9-pds-ecosystem-integration-diagram)
+- [10. UI/UX Design Principles](#10-uiux-design-principles)
+- [11. Migration Path](#11-migration-path)
+- [12. Risks and Mitigations](#12-risks-and-mitigations)
+- [13. Glossary](#13-glossary)
 
 ---
 
@@ -928,7 +929,122 @@ This stack scores highest across all weighted categories. Key advantages:
 
 ---
 
-## 8. PDS Ecosystem Integration Diagram
+## 8. Client-Side vs. Server-Side Reader Trade Study
+
+A key architectural question is whether to build a new JavaScript/TypeScript PDS4 reader library to enable fully client-side data viewing, or to keep data parsing on a Python backend. This section analyzes the tradeoffs.
+
+### Option 1: Full Client-Side (JS PDS4 Reader)
+
+Build a new `pds4-tools-js` npm package that handles PDS4 label parsing, binary data extraction, and structure rendering entirely in the browser.
+
+**Advantages:**
+
+| Advantage | Detail |
+|---|---|
+| Zero backend deployment | Entire viewer could be a static site hosted on GitHub Pages, S3, or any CDN — no server infrastructure |
+| No server costs | All compute happens in the user's browser; cloud hosting is just static file serving |
+| Offline-capable | Works as a Progressive Web App (PWA) with local files via the File API |
+| Lower latency | No network round-trip for data access once the file is loaded into the browser |
+| Simpler architecture | No WebSocket, no session management, no server scaling concerns |
+| Embeddable | Can be embedded as a `<script>` tag in any web page (PDS portal, OLAF, mission sites) |
+
+**Disadvantages:**
+
+| Disadvantage | Detail |
+|---|---|
+| Browser memory ceiling | Browsers typically cap at 2–4 GB heap. A 1 GB FITS cube consumes most of that budget after parsing + display buffers. Python can memory-map files and stream slices; JS must load into `ArrayBuffer` |
+| PDS4 label complexity | PDS4 labels are XML with namespace-qualified Schematron validation, XPath-based pointer resolution, and cross-references to Display/Spectral dictionaries. Correct reimplementation in JS is a 6–12 month effort |
+| Binary format parsing | `Table_Binary` requires byte-level offset calculations with MSB/LSB handling, scaling/offset transforms, and Special_Constants masking. NumPy does this natively; in JS you need `DataView` + manual struct unpacking |
+| No code reuse | The Python `pds4_tools` library already handles all PDS4 data types correctly. A JS reader starts from zero with no shared validation against the existing test suite |
+| Large file reality | PDS data products routinely hit 500 MB–2 GB (HiRISE images, radar cubes, spectral data). These cannot be loaded fully client-side |
+| Maintenance burden | Two reader implementations (Python + JS) must be kept in sync with PDS4 Information Model updates (released every 6 months) |
+
+### Option 2: Server-Side Only (Python Backend)
+
+Keep all data parsing on a Python backend using the existing `pds4_tools` library. The browser receives only rendered outputs (image tiles, paginated table rows, chart data).
+
+This is the approach recommended in Section 7 (Option A: FastAPI + React).
+
+**Advantages:** Maximum code reuse, handles arbitrarily large files, single reader implementation to maintain.
+
+**Disadvantages:** Requires a running backend (even for local mode), adds deployment complexity, server costs for cloud mode.
+
+### Option 3: Tiered Hybrid (Recommended)
+
+Combine both approaches based on file size and use case:
+
+| File Size | Strategy | Reader | Rationale |
+|---|---|---|---|
+| **< 50 MB** | Client-side JS | `pds4-tools-js` (new) | Fast, no backend needed; covers browse products, small tables, document products |
+| **50 MB – 2 GB** | Server-side Python | `pds4_tools` (existing) | Stream tiles/pages to browser; handles most observational products |
+| **> 2 GB** | Server-side + cloud-optimized | `pds4_tools` + COG/Zarr | Partial reads from cloud storage; Phase 2+ |
+
+#### Recommended JS Library Scope
+
+Rather than reimplementing the full `pds4_tools` data reader in JavaScript, build a **focused, lightweight JS library** with a limited but high-value scope:
+
+| Capability | Include in JS? | Rationale |
+|---|---|---|
+| PDS4 XML label parsing | Yes | Enables instant label browsing with zero backend. XML parsing is well-supported in browsers via `DOMParser`. |
+| Label section extraction | Yes | Identification Area, Observation Area, etc. — pure XML operations |
+| Display Dictionary reading | Yes | Needed to correctly orient images client-side |
+| Table_Delimited (CSV) reading | Yes | Trivial to parse; many PDS4 tables are delimited |
+| Small Array reading (< 50 MB) | Yes | `ArrayBuffer` + `DataView` for fixed-size numeric arrays |
+| Table_Binary reading | Partial | Support common cases (fixed-width numeric fields); defer complex cases (groups, bit fields) to server |
+| Table_Character reading | Yes | Fixed-width text parsing is straightforward in JS |
+| Special_Constants masking | Yes | Required for correct data display |
+| Spectral Dictionary reading | No | Too specialized; defer to server |
+| PDS3 label parsing | No | Legacy format; server-only |
+| Large file streaming | No | Browser limitations make this impractical |
+
+#### Architecture with Tiered Reader
+
+```mermaid
+graph TB
+    subgraph "Browser"
+        FE[Frontend SPA]
+        JSR[pds4-tools-js<br/>Client-Side Reader<br/>Labels + Small Files]
+    end
+
+    subgraph "Backend (Optional for small files)"
+        API[FastAPI Server]
+        PYR[pds4_tools<br/>Server-Side Reader<br/>All Files]
+    end
+
+    subgraph "Data Sources"
+        LOCAL[Local Files<br/>via File API]
+        URL[HTTP/HTTPS URLs]
+        S3[Cloud Storage<br/>Phase 2+]
+    end
+
+    FE -->|small files < 50 MB| JSR
+    FE -->|large files / complex types| API
+    API --> PYR
+
+    JSR --> LOCAL
+    JSR --> URL
+    PYR --> LOCAL
+    PYR --> URL
+    PYR --> S3
+
+    style JSR fill:#F39C12,color:#fff
+    style PYR fill:#2ECC71,color:#fff
+    style FE fill:#4A90D9,color:#fff
+```
+
+#### Development Phasing
+
+| Phase | JS Library Scope | Backend Dependency |
+|---|---|---|
+| **v1** | Label parsing + section extraction only | Required for all data viewing |
+| **v1.x** | Add Table_Delimited + small Array reading | Optional for small files |
+| **Phase 2+** | Add Table_Character, Table_Binary (common cases) | Optional for files < 50 MB |
+
+This tiered approach allows the viewer to work as a **zero-install static site for label browsing and small file viewing** while retaining the Python backend for the heavy lifting that browsers cannot handle. The JS library also becomes a reusable community asset — embeddable in PDS portals, OLAF, mission-specific tools, and Jupyter notebooks (via a JS kernel or WebAssembly bridge).
+
+---
+
+## 9. PDS Ecosystem Integration Diagram
 
 ```mermaid
 graph LR
@@ -1014,7 +1130,7 @@ graph LR
 
 ---
 
-## 9. UI/UX Design Principles
+## 10. UI/UX Design Principles
 
 ### Progressive Disclosure
 
@@ -1073,7 +1189,7 @@ The viewer must serve three distinct user populations:
 
 ---
 
-## 10. Migration Path
+## 11. Migration Path
 
 ### User Transition
 
@@ -1098,7 +1214,7 @@ A formal parity checklist should be maintained during development, tracking each
 
 ---
 
-## 11. Risks and Mitigations
+## 12. Risks and Mitigations
 
 | # | Risk | Likelihood | Impact | Mitigation |
 |---|---|---|---|---|
@@ -1115,7 +1231,7 @@ A formal parity checklist should be maintained during development, tracking each
 
 ---
 
-## 12. Glossary
+## 13. Glossary
 
 | Term | Definition |
 |---|---|
